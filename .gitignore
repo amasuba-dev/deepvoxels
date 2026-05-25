@@ -102,3 +102,13 @@ venv.bak/
 
 # mypy
 .mypy_cache/
+
+# Training artifacts and generated outputs
+logs/
+logs_test/
+smoke_logs/
+
+# Local dataset artifacts
+plant_data/*.npy
+plant_data/*.jpg
+plant_data/rgb/

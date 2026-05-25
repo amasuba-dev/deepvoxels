@@ -58,10 +58,22 @@ parser.add_argument('--nf0', type=int, default=64,
 parser.add_argument('--near_plane', type=float, default=np.sqrt(3)/2,
                     help='Position of the near plane.')
 
+# Improved loss weights from paper methodology
+parser.add_argument('--feat_match_weight', type=float, default=10.0,
+                    help='Weight for feature matching loss. Improves training stability.')
+parser.add_argument('--depth_smooth_weight', type=float, default=0.1,
+                    help='Weight for depth map smoothing regularization.')
+parser.add_argument('--use_spectral_norm', action='store_true', default=True,
+                    help='Use spectral normalization in discriminator for stability.')
+
 opt = parser.parse_args()
 print('\n'.join(["%s: %s" % (key, value) for key, value in vars(opt).items()]))
 
-device = torch.device('cuda')
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+
+def _safe_name(path):
+    return os.path.basename(os.path.normpath(path))
 
 input_image_dims = [opt.img_sidelength, opt.img_sidelength]
 proj_image_dims = [64, 64] # Height, width of 2d feature map used for lifting and rendering.
@@ -116,9 +128,15 @@ projection = ProjectionHelper(projection_intrinsic=proj_intrinsic,
 # L1 loss
 criterionL1 = nn.L1Loss(reduction='mean').to(device)
 
-# GAN loss
-criterionGAN = GANLoss().to(device)
-discriminator = PatchDiscriminator(input_nc=3).to(device)
+# GAN loss (improved with hinge loss formulation)
+criterionGAN = GANLoss(loss_type='hinge').to(device)
+discriminator = PatchDiscriminator(input_nc=3, use_spectral_norm=opt.use_spectral_norm).to(device)
+
+# Feature matching loss for training stability
+criterion_feat_match = FeatureMatchingLoss(weight=opt.feat_match_weight).to(device)
+
+# Depth smoothing regularization
+criterion_depth_smooth = DepthSmoothingLoss(weight=opt.depth_smooth_weight).to(device)
 
 # Optimizers
 optimizerD = torch.optim.Adam(discriminator.parameters(), lr=opt.lr)
@@ -151,7 +169,8 @@ def train():
     train_dataset = NovelViewTriplets(root_dir=opt.data_root,
                                       img_size=input_image_dims,
                                       sampling_pattern=opt.sampling_pattern)
-    dataloader = DataLoader(train_dataset, batch_size=1, shuffle=True, num_workers=8)
+    # Windows-safe default: keep data loading in the main process.
+    dataloader = DataLoader(train_dataset, batch_size=1, shuffle=True, num_workers=0)
 
     # directory name contains some info about hyperparameters.
     dir_name = os.path.join(datetime.datetime.now().strftime('%m_%d'),
@@ -159,7 +178,7 @@ def train():
                             (opt.sampling_pattern + '_') +
                             ('%0.2f_l1_weight_' % opt.l1_weight) +
                             ('%d_trgt_' % opt.num_trgt) +
-                            '_' + opt.data_root.strip('/').split('/')[-1] +
+                            '_' + _safe_name(opt.data_root) +
                             opt.experiment_name)
 
     log_dir = os.path.join(opt.logging_root, 'logs', dir_name)
@@ -221,6 +240,10 @@ def train():
 
             losses_d = []
             losses_g = []
+            losses_g_gan_all = []
+            losses_g_l1_all = []
+            losses_g_feat_match_all = []
+            losses_g_depth_smooth_all = []
 
             optimizerD.zero_grad()
             optimizerG.zero_grad()
@@ -231,14 +254,14 @@ def train():
                 #######
                 out_perm = outputs[idx]  # batch, ndf, height, width
 
-                # Fake forward step
-                pred_fake = discriminator.forward(
-                    out_perm.detach())  # Detach to make sure no gradients go into generator
+                # Fake forward step - get both outputs and intermediate features
+                pred_fake, fake_features = discriminator.forward(
+                    out_perm.detach(), return_features=True)  # Detach to make sure no gradients go into generator
                 loss_d_fake = criterionGAN(pred_fake, False)
 
                 # Real forward step
                 real_input = trgt_views[idx]['gt_rgb'].float().to(device)
-                pred_real = discriminator.forward(real_input)
+                pred_real, real_features = discriminator.forward(real_input, return_features=True)
                 loss_d_real = criterionGAN(pred_real, True)
 
                 # Combined Loss
@@ -248,18 +271,44 @@ def train():
                 ## Train generator
                 #######
                 # Try to fake discriminator
-                pred_fake = discriminator.forward(out_perm)
-                loss_g_gan = criterionGAN(pred_fake, True)
+                pred_fake_for_gen = discriminator.forward(out_perm)
+                loss_g_gan = criterionGAN(pred_fake_for_gen, True)
 
                 loss_g_l1 = l1_losses[idx] * opt.l1_weight
-                losses_g.append(loss_g_gan + loss_g_l1)
+                
+                # Depth smoothness regularization (if depth maps are available)
+                loss_depth_smooth = torch.tensor(0.0, device=device)
+                if depth_maps[idx] is not None and depth_maps[idx].shape[0] > 0:
+                    loss_depth_smooth = criterion_depth_smooth(
+                        depth_maps[idx][:, :, 5:-5, 5:-5], 
+                        trgt_views[idx]['gt_rgb'].to(device)
+                    )
+                
+                # Feature matching loss (ensures intermediate features match between real and fake)
+                loss_feat_match = torch.tensor(0.0, device=device)
+                _, fake_features_gen = discriminator.forward(out_perm, return_features=True)
+                if len(fake_features_gen) > 0 and len(real_features) > 0:
+                    loss_feat_match = criterion_feat_match(fake_features_gen, real_features)
+                
+                losses_g_gan_all.append(loss_g_gan)
+                losses_g_l1_all.append(loss_g_l1)
+                losses_g_feat_match_all.append(loss_feat_match)
+                losses_g_depth_smooth_all.append(loss_depth_smooth)
+                
+                losses_g.append(loss_g_gan + loss_g_l1 + loss_feat_match + loss_depth_smooth)
 
             loss_d = torch.stack(losses_d, dim=0).mean()
             loss_g = torch.stack(losses_g, dim=0).mean()
+            
+            # Aggregate loss components for tensorboard logging
+            loss_g_gan_mean = torch.stack(losses_g_gan_all, dim=0).mean()
+            loss_g_l1_mean = torch.stack(losses_g_l1_all, dim=0).mean()
+            loss_g_feat_match_mean = torch.stack(losses_g_feat_match_all, dim=0).mean()
+            loss_g_depth_smooth_mean = torch.stack(losses_g_depth_smooth_all, dim=0).mean()
 
             loss_d.backward()
-            optimizerD.step()
             loss_g.backward()
+            optimizerD.step()
             optimizerG.step()
 
             print("Iter %07d   Epoch %03d   loss_gen %0.4f   loss_discrim %0.4f" % (iter, epoch, loss_g, loss_d))
@@ -292,8 +341,10 @@ def train():
 
             writer.add_scalar("discrim_loss", loss_d, iter)
             writer.add_scalar("gen_loss_total", loss_g, iter)
-            writer.add_scalar("gen_loss_l1", loss_g_l1, iter)
-            writer.add_scalar("gen_loss_g", loss_g_gan, iter)
+            writer.add_scalar("gen_loss_l1", loss_g_l1_mean, iter)
+            writer.add_scalar("gen_loss_g", loss_g_gan_mean, iter)
+            writer.add_scalar("gen_loss_feat_match", loss_g_feat_match_mean, iter)
+            writer.add_scalar("gen_loss_depth_smooth", loss_g_depth_smooth_mean, iter)
 
             iter += 1
 
@@ -314,12 +365,14 @@ def test():
     util.custom_load(model, opt.checkpoint)
     model.eval()
 
-    dataloader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=4)
+    # Windows-safe default: keep data loading in the main process.
+    dataloader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
 
     dir_name = os.path.join(datetime.datetime.now().strftime('%m_%d'),
                             datetime.datetime.now().strftime('%H-%M-%S_') +
-                            '_'.join(opt.checkpoint.strip('/').split('/')[-2:]) + '_'
-                            + opt.data_root.strip('/').split('/')[-1])
+                            os.path.basename(os.path.dirname(os.path.normpath(opt.checkpoint))) + '_'
+                            + os.path.basename(os.path.normpath(opt.checkpoint)) + '_'
+                            + _safe_name(opt.data_root))
 
     traj_dir = os.path.join(opt.logging_root, 'test_traj', dir_name)
     depth_dir = os.path.join(traj_dir, 'depth')

@@ -73,7 +73,7 @@ class RenderingNet(nn.Module):
                               dropout_prob=0.1),
                 Conv2dSame(nf0, out_channels=nf0 // 2, kernel_size=3, bias=False),
                 nn.BatchNorm2d(nf0 // 2),
-                nn.ReLU(True),
+                nn.ReLU(False),
                 Conv2dSame(nf0//2, 3, kernel_size=3)
             ]
 
@@ -106,13 +106,13 @@ class IntegrationNet(torch.nn.Module):
         self.new_integration = nn.Sequential(
             nn.ReplicationPad3d(1),
             nn.Conv3d(in_channels, nf0, kernel_size=3, padding=0, bias=True),
-            nn.Dropout2d(0.2)
+            nn.Dropout3d(0.2)
         )
 
         self.old_integration = nn.Sequential(
             nn.ReplicationPad3d(1),
             nn.Conv3d(in_channels, nf0, kernel_size=3, padding=0, bias=False),
-            nn.Dropout2d(0.2)
+            nn.Dropout3d(0.2)
         )
 
         self.update_old_net = nn.Sequential(
@@ -202,7 +202,7 @@ class OcclusionNet(nn.Module):
         self.occlusion_prep = nn.Sequential(
             Conv3dSame(nf0+1, self.occnet_nf, kernel_size=3, bias=False),
             nn.BatchNorm3d(self.occnet_nf),
-            nn.ReLU(True),
+            nn.ReLU(False),
         )
 
         num_down = min(util.num_divisible_by_2(self.frustrum_depth),

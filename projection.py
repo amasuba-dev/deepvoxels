@@ -241,11 +241,12 @@ def interpolate_lifting(image, lin_ind_3d, query_points, grid_dims):
     x = x_indices - x0.float()
     y = y_indices - y0.float()
 
-    output = torch.zeros(1, num_feats, grid_dims[0] * grid_dims[1] * grid_dims[2]).cuda()
-    output[:, :, lin_ind_3d] += image[:, :, x0, y0] * (1 - x) * (1 - y)
-    output[:, :, lin_ind_3d] += image[:, :, x1, y0] * x * (1 - y)
-    output[:, :, lin_ind_3d] += image[:, :, x0, y1] * (1 - x) * y
-    output[:, :, lin_ind_3d] += image[:, :, x1, y1] * x * y
+    output = torch.zeros(batch, num_feats, grid_dims[0] * grid_dims[1] * grid_dims[2]).cuda()
+    scatter_idcs = lin_ind_3d.view(1, 1, -1).expand(batch, num_feats, -1)
+    output = output.scatter_add(2, scatter_idcs, image[:, :, x0, y0] * (1 - x) * (1 - y))
+    output = output.scatter_add(2, scatter_idcs, image[:, :, x1, y0] * x * (1 - y))
+    output = output.scatter_add(2, scatter_idcs, image[:, :, x0, y1] * (1 - x) * y)
+    output = output.scatter_add(2, scatter_idcs, image[:, :, x1, y1] * x * y)
 
     output = output.view(batch, num_feats, grid_dims[0], grid_dims[1], grid_dims[2])  # Width first
 
@@ -279,14 +280,15 @@ def interpolate_trilinear(grid, lin_ind_frustrum, voxel_coords, img_shape, frust
 
     # output = torch.zeros(batch, num_feats, img_shape[0]*img_shape[1]*depth).cuda()
     output = torch.zeros(batch, num_feats, img_shape[0] * img_shape[1] * frustrum_depth).cuda()
-    output[:, :, lin_ind_frustrum] += grid[:, :, x0, y0, z0] * (1 - x) * (1 - y) * (1 - z)
-    output[:, :, lin_ind_frustrum] += grid[:, :, x1, y0, z0] * x * (1 - y) * (1 - z)
-    output[:, :, lin_ind_frustrum] += grid[:, :, x0, y1, z0] * (1 - x) * y * (1 - z)
-    output[:, :, lin_ind_frustrum] += grid[:, :, x0, y0, z1] * (1 - x) * (1 - y) * z
-    output[:, :, lin_ind_frustrum] += grid[:, :, x1, y0, z1] * x * (1 - y) * z
-    output[:, :, lin_ind_frustrum] += grid[:, :, x0, y1, z1] * (1 - x) * y * z
-    output[:, :, lin_ind_frustrum] += grid[:, :, x1, y1, z0] * x * y * (1 - z)
-    output[:, :, lin_ind_frustrum] += grid[:, :, x1, y1, z1] * x * y * z
+    scatter_idcs = lin_ind_frustrum.view(1, 1, -1).expand(batch, num_feats, -1)
+    output = output.scatter_add(2, scatter_idcs, grid[:, :, x0, y0, z0] * (1 - x) * (1 - y) * (1 - z))
+    output = output.scatter_add(2, scatter_idcs, grid[:, :, x1, y0, z0] * x * (1 - y) * (1 - z))
+    output = output.scatter_add(2, scatter_idcs, grid[:, :, x0, y1, z0] * (1 - x) * y * (1 - z))
+    output = output.scatter_add(2, scatter_idcs, grid[:, :, x0, y0, z1] * (1 - x) * (1 - y) * z)
+    output = output.scatter_add(2, scatter_idcs, grid[:, :, x1, y0, z1] * x * (1 - y) * z)
+    output = output.scatter_add(2, scatter_idcs, grid[:, :, x0, y1, z1] * (1 - x) * y * z)
+    output = output.scatter_add(2, scatter_idcs, grid[:, :, x1, y1, z0] * x * y * (1 - z))
+    output = output.scatter_add(2, scatter_idcs, grid[:, :, x1, y1, z1] * x * y * z)
 
     output = output.contiguous().view(batch, num_feats, frustrum_depth, img_shape[0], img_shape[1])
 

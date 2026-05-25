@@ -71,19 +71,19 @@ class DeepVoxels(nn.Module):
                            kernel_size=3,
                            bias=False),
                 self.norm(self.nf0 * self.grid_dims[-1] // 2),
-                nn.ReLU(True),
+                nn.ReLU(False),
                 Conv2dSame(self.nf0 * self.grid_dims[-1] // 2,
                            out_channels=self.nf0 * self.grid_dims[-1] // 8,
                            kernel_size=3,
                            bias=False),
                 self.norm(self.nf0 * self.grid_dims[-1] // 8),
-                nn.ReLU(True),
+                nn.ReLU(False),
                 Conv2dSame(self.nf0 * self.grid_dims[-1] // 8,
                            out_channels=self.nf0,
                            kernel_size=3,
                            bias=False),
                 self.norm(self.nf0),
-                nn.ReLU(True),
+                nn.ReLU(False),
             )
             print(self.depth_collapse_net)
 
